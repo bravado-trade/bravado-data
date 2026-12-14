@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bravado-data"
+version = "0.1.0"
+description = "Official CLI and Python client for Bravado market data: bulk Parquet downloads with resume and checksum verification."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+dependencies = []
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Topic :: Office/Business :: Financial :: Investment",
+]
+
+[project.optional-dependencies]
+parquet = ["pyarrow>=12"]
+test = ["pytest>=7"]
+
+[project.urls]
+Homepage = "https://github.com/bravado-trade/bravado-data"
+Documentation = "https://docs.bravadotrade.com/kalshi/bulk-export"
+
+[project.scripts]
+bravado-data = "bravado_data.cli:main_entry"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
