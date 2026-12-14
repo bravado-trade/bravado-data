@@ -8,8 +8,8 @@ soon as an answer arrives, so a crash at any point leaves one of:
                           the CLI never asks again without --rebuy-unknown
     unusable              the api answered 200 (charged) without a usable
                           manifest; treated like unknown
-    pending               a slice is being cut (202): each poll costs one request
-                          credit and no data credits, so the next run just polls
+    pending               a slice is being cut (202): a poll with the same key is
+                          free, so the next run just polls
     granted               a manifest is held; its links are reused until expiry
     split                 the api refused the piece as too large for one request;
                           `parts` names the smaller pieces that replace it

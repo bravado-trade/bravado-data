@@ -85,8 +85,9 @@ bravado-data download book_snapshots --from 2026-12-13 --to 2026-12-13 --ticker 
 ```
 
 A single-market slice is cut on request, as one request for up to 31 days. The CLI waits for it (the api answers
-"still cutting" with a suggested wait, and the CLI asks again, which starts no second cut; each check costs one
-request credit). The files land in `data/book_snapshots/ticker=<TICKER>/<from>_<to>/`.
+"still cutting" with a suggested wait, and the CLI asks again, which starts no second cut). Starting the cut costs one
+request credit, and the download is charged as usual when the files are ready. The checks in between are free, because
+the CLI repeats the same request with the same key. The files land in `data/book_snapshots/ticker=<TICKER>/<from>_<to>/`.
 
 `estimate` accepts any range: above 31 days it asks for one estimate per 31 days and adds them up.
 

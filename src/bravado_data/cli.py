@@ -290,7 +290,7 @@ class Run:
                 wait = retry_after(reply.body, reply.headers, default=10.0)
                 if self.now() + wait > deadline:
                     self.io.warn(f"{label(job)}: the slice is still being cut (state {reply.body.get('state', '?')}). Rerun the same "
-                                 "command to keep polling: polling never starts a second cut, and each check costs one request credit.")
+                                 "command to keep polling: polling never starts a second cut, and checks with the same key are free.")
                     return Answer("pending", reply.body)
                 self.io.say(f"{label(job)}: slice being cut ({reply.body.get('state', '?')}); checking again in {wait:.0f}s.")
                 self.sleep(wait)
