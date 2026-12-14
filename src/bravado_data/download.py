@@ -5,7 +5,8 @@ VERIFICATION HAS THREE OUTCOMES, never two:
     verified          the size matches AND the sha256 the manifest publishes matches
     size_only         the size matches; the manifest publishes no checksum for this
                       file, so its content is not verified (never reported as "ok")
-    <failure>         size_mismatch / sha256_mismatch / link_expired / not_found / error
+    <failure>         size_mismatch / sha256_mismatch / link_expired / access_denied /
+                      not_found / unplaceable / withdrawn / error
 
 A file is moved into place only after it verifies. A checksum mismatch is
 downloaded again from zero once; a second mismatch keeps the bytes as
@@ -58,7 +59,9 @@ class _Retryable(Exception):
 
 
 class _Fatal(Exception):
-    pass
+    def __init__(self, message: str, status: str = "error"):
+        super().__init__(message)
+        self.status = status
 
 
 @dataclass
@@ -102,7 +105,11 @@ def local_path(dataset: str, obj: dict, index: int, count: int, ticker: Optional
 
 
 def plan(manifest: dict, dataset: str, ticker: Optional[str]) -> List[dict]:
-    """The manifest's objects, each with its local path, size and published checksum."""
+    """The manifest's objects, each with its local path, size and published checksum.
+
+    An object that cannot be placed safely gets an `error` and is reported on its own; it never stops
+    the other files of a manifest that has already been paid for.
+    """
     objects = manifest.get("objects")
     if not isinstance(objects, list):
         raise LayoutError("the manifest carries no object list")
@@ -110,19 +117,26 @@ def plan(manifest: dict, dataset: str, ticker: Optional[str]) -> List[dict]:
     seen: Dict[str, str] = {}
     entries = []
     for index, obj in enumerate(objects):
+        obj = obj if isinstance(obj, dict) else {}
         key = str(obj.get("key", ""))
-        rel = local_path(dataset, obj, index, len(objects), ticker, start, end)
-        if rel in seen:
-            raise LayoutError(f"two objects map to one file: {seen[rel]!r} and {key!r}")
-        seen[rel] = key
-        try:
-            size = int(str(obj.get("size_bytes")))
-        except ValueError:
-            raise LayoutError(f"object {key!r} has no readable size") from None
-        if size < 0:
-            raise LayoutError(f"object {key!r} has a negative size")
         sha = obj.get("content_sha256")
-        entries.append({"key": key, "rel": rel, "size": size, "sha256_b64": sha if isinstance(sha, str) and sha else None, "url": obj.get("url")})
+        entry = {"key": key, "rel": f"<unplaced {index + 1}>", "size": 0, "url": obj.get("url"), "error": None,
+                 "sha256_b64": sha if isinstance(sha, str) and sha else None, "withdrawn": bool(obj.get("withdrawn"))}
+        try:
+            rel = local_path(dataset, obj, index, len(objects), ticker, start, end)
+            if rel in seen:
+                raise LayoutError(f"two objects map to one file: {seen[rel]!r} and {key!r}")
+            seen[rel] = key
+            entry["rel"] = rel
+            try:
+                entry["size"] = int(str(obj.get("size_bytes")))
+            except ValueError:
+                raise LayoutError(f"object {key!r} has no readable size") from None
+            if entry["size"] < 0:
+                raise LayoutError(f"object {key!r} has a negative size")
+        except LayoutError as error:
+            entry["error"] = str(error)
+        entries.append(entry)
     return entries
 
 
@@ -168,13 +182,18 @@ def _transfer(entry: dict, part: str, offset: int, opener: Opener, timeout: floa
     try:
         reply = opener(request, timeout)
     except urllib.error.HTTPError as error:
-        body = (error.read() or b"")[:2048].decode("utf-8", "replace").lower()
+        body = (error.read() or b"")[:4096].decode("utf-8", "replace").lower()
         if error.code == 403:
-            raise LinkExpired("the link was refused (403, " + ("expired" if "expired" in body else "access denied") + ")") from None
+            # Only the store's own expiry answer means "fresh links would help". Any other 403 (access
+            # denied, a file withdrawn from delivery) would fail the same way with new links, so it is
+            # never a reason to request, and pay for, the manifest again.
+            if "request has expired" in body:
+                raise LinkExpired("the link has expired (403)") from None
+            raise _Fatal("the store refused the link (403, access denied)", "access_denied") from None
         if error.code == 416 and offset == entry["size"]:
             return 0
         if error.code == 404:
-            raise _Fatal("the file is no longer at its link (404)") from None
+            raise _Fatal("the file is no longer at its link (404)", "not_found") from None
         if error.code == 429 or error.code >= 500:
             raise _Retryable(f"HTTP {error.code}") from None
         raise _Fatal(f"HTTP {error.code}") from None
@@ -223,7 +242,7 @@ def fetch(entry: dict, out_dir: str, opener: Opener = _default_open, timeout: fl
             result.status, result.detail = "link_expired", str(error)
             return result
         except _Fatal as error:
-            result.status, result.detail = ("not_found" if "404" in str(error) else "error"), str(error)
+            result.status, result.detail = error.status, str(error)
             return result
         except (_Retryable, urllib.error.URLError, socket.timeout, TimeoutError, ConnectionError, OSError, http.client.HTTPException) as error:
             last_error = redact(f"{type(error).__name__}: {error}")

@@ -48,8 +48,9 @@ bravado-data estimate book_snapshots --from 2026-12-01 --to 2026-12-07
 bravado-data download book_snapshots --from 2026-12-01 --to 2026-12-07 --out ./data
 ```
 
-`estimate` shows the size and the price on your plan before anything is charged. `download` shows the same estimate,
-asks before the charged request (add `--yes` in scripts), then downloads every file in parallel:
+`estimate` shows the size and the price on your plan before anything is charged. `download` shows the same estimate
+and asks once (add `--yes` in scripts). Then it requests the range one UTC day at a time, in order: each day's files
+are downloaded in parallel and verified before the next day is requested.
 
 ```
 data/
@@ -57,9 +58,13 @@ data/
     dt=2026-12-01/hh=00/....parquet
     dt=2026-12-01/hh=01/....parquet
     ...
-    _manifest-<id>.json    the manifest, without its download links
+    _manifest-<id>.json    one per day: the manifest, without its download links
     _report-<id>.json      one line per file: verified, size_only, or what went wrong
 ```
+
+Each day is its own request, billed in whole GB (10^9 bytes, rounded up), so a week can cost up to 7 GB more than one
+estimate for the whole week. In exchange, a day that is unavailable or refused never holds back the others, and a
+download can be stopped and resumed at any day.
 
 To see every dataset, its coverage and your price per GB:
 
@@ -79,31 +84,44 @@ bravado-data catalog --json   # full field schemas, coverage and limitations
 bravado-data download book_snapshots --from 2026-12-13 --to 2026-12-13 --ticker KXBTCD-26DEC13-T101999.99 --out ./data
 ```
 
-A single-market slice is cut on request. The CLI waits for it (the api answers "still cutting" with a suggested
-wait, and the CLI asks again, which starts no second cut). The files land in
-`data/book_snapshots/ticker=<TICKER>/<from>_<to>/`.
+A single-market slice is cut on request, as one request for up to 31 days. The CLI waits for it (the api answers
+"still cutting" with a suggested wait, and the CLI asks again, which starts no second cut; each check costs one
+request credit). The files land in `data/book_snapshots/ticker=<TICKER>/<from>_<to>/`.
+
+`estimate` accepts any range: above 31 days it asks for one estimate per 31 days and adds them up.
 
 ## Resume and verification
 
-Run the same command again at any time: it continues where it stopped.
+Run the same command again at any time: it continues where it stopped. Finished days are skipped without any api
+call.
 
 - Files already complete are checked and skipped. A partial file continues from its last byte.
 - Every file is checked against its size and, when the manifest publishes one, its SHA-256. A file that does not match
   is downloaded again from zero; if it still does not match, it is kept as `<name>.corrupt` and the run fails loudly.
 - Transient network or storage errors are retried with exponential backoff.
 - `bravado-data verify <dataset> --from ... --to ... --out ./data` re-checks the files offline, any time later.
+- One download runs per output folder at a time; a second one on the same `--out` is refused.
 
-Download links are valid for the time shown when the manifest arrives (`Links valid until ...`). If a download outlives
-them, the CLI requests the manifest again for fresh links, which is billed as a new request, up to `--max-refreshes`
-times (default 1). For very large ranges, splitting them into a few runs keeps each one well inside the link lifetime.
+How each day's request can end:
 
-If the api's answer to a manifest request is lost on the way (a timeout or a dropped connection), the CLI never asks
-again on its own, because the request may already have been charged. It tells you so; check your usage in the
-Console and rerun with `--yes` to request it again.
+- **Delivered**: downloaded and verified.
+- **No data**: the api serves nothing for that day. It is listed in the summary, nothing is charged, and the run goes
+  on to the next day.
+- **Too large for one request**: the day is requested again in smaller parts, by hours.
+- **Daily allowance reached**: your plan's per-UTC-day download allowance is used up. The run stops with exit code
+  `7` and prints when it resets; finished days are kept. Rerun the same command after that time.
+
+Download links are valid for the time shown when the manifest arrives (`Links valid until ...`). If a day outlives
+them, the CLI asks for fresh links for that day's missing hours only. That is a new charged request for those hours,
+made at most `--max-refreshes` times per day (default 1).
+
+If the answer to a manifest request is lost on the way (a timeout, a dropped connection, a server error), the request
+may already have been charged, so the CLI never repeats it on its own, not even with `--yes`. That day is skipped and
+reported; check your usage in the Console, then rerun with `--rebuy-unknown` to request it again.
 
 Exit codes: `0` every file verified; `3` every file complete, some without a published checksum (size checked);
 `1` a failure (rerun to resume); `2` usage or credentials; `4` confirmation needed; `5` a manifest request got no
-readable answer; `6` a slice is still being cut after `--max-wait`.
+usable answer (see above); `6` a slice is still being cut after `--max-wait`; `7` the daily allowance is used up.
 
 ## Read the files
 

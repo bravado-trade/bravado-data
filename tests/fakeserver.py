@@ -57,6 +57,15 @@ class FakeBravado:
         self.manifest_override: Optional[tuple] = None  # (status, body bytes, content type)
         self.max_manifests = 10  # a client stuck in a loop gets a refusal here instead of hanging the test
         self.ttl_seconds = 3600
+        self.max_objects: Optional[int] = None  # more objects in one manifest: 413
+        self.max_range_days = 31
+        self.cap_bytes: Optional[int] = None  # the plan's daily allowance: 402 once a manifest would pass it
+        self.used_bytes = 0
+        self.charged: List[tuple] = []  # (from, to, bytes) for every manifest that was charged
+        self.withhold_manifests = 0  # charged 200s whose body the api withheld
+        self.deny_names: set = set()  # objects the store refuses with a 403 that is not expiry
+        self.estimate_bytes_null = False
+        self.events: List[tuple] = []  # ("manifest", from) and ("get", name), in the order they happened
         self.api_requests: List[dict] = []
         self.object_gets: List[dict] = []
         self.bad_signatures = 0
@@ -77,6 +86,33 @@ class FakeBravado:
 
     def gets_of(self, name: str) -> List[dict]:
         return [g for g in self.object_gets if g["name"] == name]
+
+    def manifest_bounds(self, dataset: str = "book_snapshots") -> List[tuple]:
+        return [(r["query"].get("from"), r["query"].get("to")) for r in self.api_requests if r["path"].endswith("/bulk/" + dataset)]
+
+    # ── the api's window rules (`bulk-export.window.ts`) ───────────────────
+    @staticmethod
+    def window(query: dict) -> tuple:
+        start, end = query["from"], query["to"]
+        first = datetime.strptime(start[:10], "%Y-%m-%d")
+        last = datetime.strptime(end[:10], "%Y-%m-%d")
+        days = [(first + timedelta(days=n)).strftime("%Y-%m-%d") for n in range((last - first).days + 1)]
+        first_hour = int(start[11:13]) if "T" in start else 0
+        last_hour = int(end[11:13]) if "T" in end else 23
+        return days, first_hour, last_hour, ("T" in start or "T" in end)
+
+    def in_window(self, key: str, window: tuple) -> bool:
+        days, first_hour, last_hour, hourly = window
+        match = re.search(r"/dt=(\d{4}-\d{2}-\d{2})(?:/hh=(\d{2}))?/", key)
+        if not match or match.group(1) not in days:
+            return False
+        if not hourly:
+            return True
+        if match.group(2) is None:
+            return False  # an hourly window drops an object whose key names no hour
+        lo = first_hour if match.group(1) == days[0] else 0
+        hi = last_hour if match.group(1) == days[-1] else 23
+        return lo <= int(match.group(2)) <= hi
 
     # ── the api's own canonicalization, from the wire ──────────────────────
     def canonical_from_wire(self, raw_path: str) -> str:
@@ -142,12 +178,18 @@ class FakeBravado:
         path = unquote(parts.path)
         if path.endswith("/bulk/catalog"):
             return h._json(200, CATALOG)
+        window = self.window(query) if "from" in query and "to" in query else None
+        if window is not None and (len(window[0]) > self.max_range_days or not window[0]
+                                   or (len(window[0]) == 1 and window[2] < window[1])):
+            return h._json(400, {"code": "INVALID_RANGE", "error": f"at most {self.max_range_days} days, in order"})
         if path.endswith("/bulk/estimate"):
-            total = sum(len(o.data) for o in (self.slice_objects if "ticker" in query else self.objects))
+            chosen = self.slice_objects if "ticker" in query else [o for o in self.objects if self.in_window(o.key, window)]
+            total = sum(len(o.data) for o in chosen)
             return h._json(200, {
                 "venue": "kalshi", "dataset": query.get("dataset"), "from": query.get("from"), "to": query.get("to"),
                 "ticker": query.get("ticker"), "tickers": [query["ticker"]] if "ticker" in query else [],
-                "bytes": str(total), "credits": 1, "usd": 0.01, "usd_at_overage_rate": 0.01, "usd_reason": "test plan",
+                "bytes": None if self.estimate_bytes_null else str(total), "credits": 1, "usd": 0.01,
+                "usd_at_overage_rate": 0.01, "usd_reason": "test plan",
                 "exact": "ticker" not in query, "missing_days": [], "declared_gaps": [], "days_measured": 1,
                 "basis": "whole_day_partitions_upper_bound" if "ticker" in query else "measured_partitions",
                 "reason": None, "purchasable": True, "observed_days": [],
@@ -169,10 +211,28 @@ class FakeBravado:
                 self.pending_polls -= 1
             return h._json(202, {"state": "RUNNING", "query_execution_id": "q-1", "retry_after_seconds": 0, "ticker": ticker,
                                  "message": "The slice is being cut. Repeat this exact request to poll."}, {"Retry-After": "0"})
+        objects = self.slice_objects if ticker else [o for o in self.objects if self.in_window(o.key, window)]
+        if not ticker and not objects:
+            return h._json(409, {"code": "BULK_RANGE_UNAVAILABLE", "error": "nothing served in this range",
+                                 "unavailable_days": window[0]})
+        if self.max_objects is not None and len(objects) > self.max_objects:
+            return h._json(413, {"code": "BULK_RANGE_TOO_LARGE", "error": f"more than {self.max_objects} objects"})
+        total = sum(len(o.data) for o in objects)
         with self.lock:
+            if self.cap_bytes is not None and self.used_bytes + total > self.cap_bytes:
+                return h._json(402, {"code": "BULK_DAILY_CAP_REACHED", "error": "allowance used",
+                                     "used_bytes": str(self.used_bytes), "requested_bytes": str(total),
+                                     "cap_bytes": str(self.cap_bytes), "resets_at": "2026-12-15T00:00:00.000Z"})
+            self.used_bytes += total
+            self.charged.append((query["from"], query["to"], total))
+            self.events.append(("manifest", query["from"]))
+            withhold = self.withhold_manifests > 0
+            if withhold:
+                self.withhold_manifests -= 1
             self.generation += 1
             gen = self.generation
-        objects = self.slice_objects if ticker else self.objects
+        if withhold:  # the api's response guard: status kept (it was charged), body replaced
+            return h._json(200, {"code": "RESPONSE_WITHHELD", "error": "withheld", "request_id": "req-test-1"})
         count = len(objects)
         listed = []
         for i, obj in enumerate(objects):
@@ -201,6 +261,7 @@ class FakeBravado:
         rng = h.headers.get("Range")
         with self.lock:
             self.object_gets.append({"name": name, "gen": int(gen), "range": rng})
+            self.events.append(("get", name))
             expired = int(gen) in self.expired
             if not expired and self.expire_after_gets is not None and int(gen) == self.generation:
                 live = sum(1 for g in self.object_gets if g["gen"] == int(gen))
@@ -218,8 +279,9 @@ class FakeBravado:
             short = self.short_serves.get(name, 0)
             if short:
                 self.short_serves[name] = short - 1
-        if expired:
-            body = b"<?xml version=\"1.0\"?><Error><Code>AccessDenied</Code><Message>Request has expired</Message></Error>"
+        if expired or name in self.deny_names:
+            message = b"Request has expired" if expired else b"Access Denied"
+            body = b"<?xml version=\"1.0\"?><Error><Code>AccessDenied</Code><Message>" + message + b"</Message></Error>"
             h.send_response(403)
             h.send_header("Content-Type", "application/xml")
             h.send_header("Content-Length", str(len(body)))
