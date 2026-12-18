@@ -71,7 +71,7 @@ MUTANTS = [
      "test_expired_links_beyond_the_refresh_limit_stop_and_stay_stopped"),
     ("refresh-persisted", C, 'refreshes = int(job.state.get("refreshes", 0))', "refreshes = 0",
      "test_expired_links_beyond_the_refresh_limit_stop_and_stay_stopped"),
-    ("refresh-narrowed", C, 'narrowed = None if self.args.ticker else chunks.narrowed([e["key"] for e in todo])', "narrowed = None",
+    ("refresh-narrowed", C, 'narrowed = None if (self.args.ticker or self.args.series) else chunks.narrowed([e["key"] for e in todo])', "narrowed = None",
      "test_expired_link_refreshes_only_the_missing_hours"),
     ("narrow-needs-every-hour", K, "if not hours or any(h is None for h in hours):\n        return None",
      "hours = [h for h in hours if h is not None]\n    if not hours:\n        return None",
