@@ -79,19 +79,22 @@ def _durable(fd: int) -> None:
     os.fsync(fd)
 
 
-def job_id(dataset: str, start: str, end: str, ticker: Optional[str]) -> str:
-    raw = json.dumps([dataset, start, end, ticker or ""], separators=(",", ":"))
+def job_id(dataset: str, start: str, end: str, ticker: Optional[str], series: Optional[str] = None) -> str:
+    # A series is named only when there is one, so every ticker or whole-day id is what it always was.
+    raw = json.dumps([dataset, start, end, ticker or ""] + ([f"series:{series}"] if series else []), separators=(",", ":"))
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
 
 class Job:
-    def __init__(self, out_dir: str, dataset: str, start: str, end: str, ticker: Optional[str]):
+    def __init__(self, out_dir: str, dataset: str, start: str, end: str, ticker: Optional[str], series: Optional[str] = None):
         self.out_dir, self.dataset, self.start, self.end, self.ticker = out_dir, dataset, start, end, ticker
-        self.id = job_id(dataset, start, end, ticker)
+        self.series = series
+        self.id = job_id(dataset, start, end, ticker, series)
         self.path = os.path.join(out_dir, STATE_DIR, f"{self.id}.json")
         self.state: dict = {
             "version": VERSION,
-            "request": {"dataset": dataset, "from": start, "to": end, "ticker": ticker},
+            # `series` only when there is one, so an existing state file still matches its request.
+            "request": {"dataset": dataset, "from": start, "to": end, "ticker": ticker, **({"series": series} if series else {})},
             "status": "new",
             "manifest": None,
             "estimate": None,

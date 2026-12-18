@@ -84,14 +84,18 @@ def _slice_name(url: object, ticker: str, start: str, end: str, index: int, coun
     return f"{ticker}_{start}_{end}_{str(index + 1).zfill(len(str(count)))}.parquet"
 
 
-def local_path(dataset: str, obj: dict, index: int, count: int, ticker: Optional[str], start: str, end: str) -> str:
+def local_path(dataset: str, obj: dict, index: int, count: int, ticker: Optional[str], start: str, end: str,
+               series: Optional[str] = None) -> str:
     """Where a manifest object goes, relative to the output directory."""
     key = str(obj.get("key", ""))
     if ".." in key.split("/") or key.startswith("/") or "\\" in key:
         raise LayoutError(f"refusing an object key that leaves the output directory: {key!r}")
-    if ticker:
-        # A slice is cut across the whole window, not per hour: one folder per request.
-        parts = [dataset, f"ticker={ticker}", f"{start}_{end}", _slice_name(obj.get("url"), ticker, start, end, index, count)]
+    if ticker or series:
+        # A slice is cut across the whole window, not per hour: one folder per request,
+        # `ticker=T` for one market, `series=S` for every market of a series.
+        folder = f"ticker={ticker}" if ticker else f"series={series}"
+        stem = ticker or str(series)
+        parts = [dataset, folder, f"{start}_{end}", _slice_name(obj.get("url"), stem, start, end, index, count)]
     else:
         match = DT_HH.search(key)
         if not match:
@@ -104,7 +108,7 @@ def local_path(dataset: str, obj: dict, index: int, count: int, ticker: Optional
     return os.path.join(*parts)
 
 
-def plan(manifest: dict, dataset: str, ticker: Optional[str]) -> List[dict]:
+def plan(manifest: dict, dataset: str, ticker: Optional[str], series: Optional[str] = None) -> List[dict]:
     """The manifest's objects, each with its local path, size and published checksum.
 
     An object that cannot be placed safely gets an `error` and is reported on its own; it never stops
@@ -123,7 +127,7 @@ def plan(manifest: dict, dataset: str, ticker: Optional[str]) -> List[dict]:
         entry = {"key": key, "rel": f"<unplaced {index + 1}>", "size": 0, "url": obj.get("url"), "error": None,
                  "sha256_b64": sha if isinstance(sha, str) and sha else None, "withdrawn": bool(obj.get("withdrawn"))}
         try:
-            rel = local_path(dataset, obj, index, len(objects), ticker, start, end)
+            rel = local_path(dataset, obj, index, len(objects), ticker, start, end, series)
             if rel in seen:
                 raise LayoutError(f"two objects map to one file: {seen[rel]!r} and {key!r}")
             seen[rel] = key

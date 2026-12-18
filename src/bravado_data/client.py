@@ -147,9 +147,9 @@ class Client:
     def catalog(self) -> dict:
         return self._get_retrying("/catalog").body
 
-    def estimate(self, dataset: str, start: str, end: str, ticker: Optional[str] = None) -> dict:
-        return self._get_retrying("/estimate", {"dataset": dataset, "from": start, "to": end, "ticker": ticker}).body
+    def estimate(self, dataset: str, start: str, end: str, ticker: Optional[str] = None, series: Optional[str] = None) -> dict:
+        return self._get_retrying("/estimate", {"dataset": dataset, "from": start, "to": end, "ticker": ticker, "series": series}).body
 
-    def manifest(self, dataset: str, start: str, end: str, ticker: Optional[str] = None) -> Response:
+    def manifest(self, dataset: str, start: str, end: str, ticker: Optional[str] = None, series: Optional[str] = None) -> Response:
         """ONE attempt. 200 is a charged manifest; 202 is a slice still being cut (repeat the same request to poll)."""
-        return self._get(f"/{dataset}", {"from": start, "to": end, "ticker": ticker})
+        return self._get(f"/{dataset}", {"from": start, "to": end, "ticker": ticker, "series": series})
