@@ -100,6 +100,11 @@ bravado-data download book_events --from 2026-12-13 --to 2026-12-13 --series KXE
 The files land in `data/book_events/series=<SERIES>/<from>_<to>/`. Its estimate is the whole-day ceiling, like a
 single market's.
 
+A series that does not exist is not a free mistake. When the api can confirm that no series has that ticker, the request
+is refused with `404 UNKNOWN_SERIES` before anything is charged. When it cannot confirm it, the slice is cut anyway: a
+series with no markets in your window gives an empty slice, and that request still costs its request credit. Check the
+series ticker first (it is the part of a market ticker before the first `-`).
+
 `estimate` accepts any range: above 31 days it asks for one estimate per 31 days and adds them up.
 
 ## Resume and verification
