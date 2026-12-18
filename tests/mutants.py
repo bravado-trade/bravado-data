@@ -101,6 +101,26 @@ MUTANTS = [
      "test_redact_hides_presigned_links"),
     ("credentials-mode", A, "if info.st_mode & (stat.S_IRWXG | stat.S_IRWXO):", "if False:",
      "test_credentials_file_readable_by_others_is_refused"),
+    # --series (T3): one series, sent as series=, filed by series, its own job
+    ("series-sent-as-ticker", "src/bravado_data/client.py", '{"from": start, "to": end, "ticker": ticker, "series": series}',
+     '{"from": start, "to": end, "ticker": ticker or series}', "test_series_download_sends_series_and_files_by_series"),
+    ("series-folder", D, 'folder = f"ticker={ticker}" if ticker else f"series={series}"', 'folder = f"ticker={ticker or series}"',
+     "test_series_download_sends_series_and_files_by_series"),
+    ("series-job-id", J, ' + ([f"series:{series}"] if series else [])', "",
+     "test_a_series_and_a_ticker_spelled_alike_never_share_a_job_or_a_folder"),
+    ("job-id-stable", J, '[dataset, start, end, ticker or ""] + ', '[dataset, start, end, ticker or "", series or ""] + ',
+     "test_ticker_and_whole_day_job_ids_are_unchanged"),
+    ("series-not-a-slice", C, "        if self.args.ticker or self.args.series:\n            return chunks.windows(self.args.start, self.args.end)",
+     "        if self.args.ticker:\n            return chunks.windows(self.args.start, self.args.end)",
+     "test_a_series_slice_is_not_split_by_day_only_at_31_days"),
+    ("series-mutex", C, "        subject = p.add_mutually_exclusive_group()", "        subject = p",
+     "test_series_and_ticker_together_are_refused_before_any_request"),
+    ("series-validator", C, 'SERIES = re.compile(r"[A-Z0-9]{1,32}")', 'SERIES = re.compile(r".{0,64}")',
+     "test_malformed_series_is_refused_before_any_request"),
+    ("series-estimate", C, "quotes = [client.estimate(dataset, lo, hi, ticker, series)", "quotes = [client.estimate(dataset, lo, hi, ticker)",
+     "test_series_estimate_sends_series_and_states_the_ceiling"),
+    ("series-report", C, ', **({"series": args.series} if args.series else {})}', "}",
+     "test_series_report_names_the_series"),
 ]
 
 FAILED = re.compile(r"^FAILED \S+::(\w+)", re.MULTILINE)

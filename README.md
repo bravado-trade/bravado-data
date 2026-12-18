@@ -89,6 +89,17 @@ A single-market slice is cut on request, as one request for up to 31 days. The C
 request credit, and the download is charged as usual when the files are ready. The checks in between are free, because
 the CLI repeats the same request with the same key. The files land in `data/book_snapshots/ticker=<TICKER>/<from>_<to>/`.
 
+`--series` asks for every market of one series at once: every market whose ticker starts with the series and a `-`
+(`KXETH15M` gives `KXETH15M-…`, never `KXETH15MX-…`). A series is upper-case letters and digits only. It is cut the
+same way as a single market, and cannot be combined with `--ticker`:
+
+```bash
+bravado-data download book_events --from 2026-12-13 --to 2026-12-13 --series KXETH15M --out ./data
+```
+
+The files land in `data/book_events/series=<SERIES>/<from>_<to>/`. Its estimate is the whole-day ceiling, like a
+single market's.
+
 `estimate` accepts any range: above 31 days it asks for one estimate per 31 days and adds them up.
 
 ## Resume and verification

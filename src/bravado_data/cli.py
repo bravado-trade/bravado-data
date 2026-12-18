@@ -1,9 +1,9 @@
 """`bravado-data`: bulk download of Bravado market-data history.
 
     bravado-data catalog
-    bravado-data estimate book_snapshots --from 2026-12-01 --to 2026-12-07 [--ticker T]
-    bravado-data download book_snapshots --from 2026-12-01 --to 2026-12-07 --out ./data [--ticker T] [--yes]
-    bravado-data verify   book_snapshots --from 2026-12-01 --to 2026-12-07 --out ./data [--ticker T] [--parquet]
+    bravado-data estimate book_snapshots --from 2026-12-01 --to 2026-12-07 [--ticker T | --series S]
+    bravado-data download book_snapshots --from 2026-12-01 --to 2026-12-07 --out ./data [--ticker T | --series S] [--yes]
+    bravado-data verify   book_snapshots --from 2026-12-01 --to 2026-12-07 --out ./data [--ticker T | --series S] [--parquet]
 
 A download is bought one UTC day at a time (a single-market slice: one request
 per 31 days), in order, and each day is downloaded and verified before the
@@ -39,6 +39,8 @@ EXIT_OK, EXIT_FAIL, EXIT_USAGE, EXIT_UNVERIFIED, EXIT_CONFIRM, EXIT_UNKNOWN, EXI
 SEVERITY = (EXIT_UNKNOWN, EXIT_FAIL, EXIT_CONFIRM, EXIT_CAP, EXIT_PENDING, EXIT_UNVERIFIED, EXIT_OK)
 BOUND = re.compile(r"\d{4}-\d{2}-\d{2}(T([01]\d|2[0-3]))?")
 TICKER = re.compile(r"[A-Z0-9](?:[A-Z0-9-]|\.(?=[A-Z0-9])){0,63}")
+# A series ticker (e.g. KXETH15M): upper-case letters and digits only; the slice is every market `S-…`.
+SERIES = re.compile(r"[A-Z0-9]{1,32}")
 DATASET = re.compile(r"[a-z0-9][a-z0-9_]{0,63}")
 UPPER_BOUND = "whole_day_partitions_upper_bound"
 
@@ -114,7 +116,7 @@ def show_estimate(io: Io, quote: dict) -> None:
     io.say(line + f"  [basis: {quote.get('basis') or 'unknown'}]")
     if quote.get("windows"):
         io.say(f"  Summed over {quote['windows']} estimates of at most {chunks.MAX_RANGE_DAYS} days each.")
-    if quote.get("ticker"):
+    if quote.get("ticker") or quote.get("series"):
         io.say("  A per-market slice is priced at the whole-day ceiling; the slice delivered is smaller.")
     if quote.get("reason"):
         io.say(f"  {quote['reason']}")
@@ -130,9 +132,9 @@ def _sum(values: List[object], cast: Callable[[object], object]) -> object:
         return None
 
 
-def estimate_range(client: Client, dataset: str, start: str, end: str, ticker: Optional[str]) -> dict:
+def estimate_range(client: Client, dataset: str, start: str, end: str, ticker: Optional[str], series: Optional[str] = None) -> dict:
     """One estimate per window the api accepts (31 days), summed. Nothing here is charged for data."""
-    quotes = [client.estimate(dataset, lo, hi, ticker) for lo, hi in chunks.windows(start, end)]
+    quotes = [client.estimate(dataset, lo, hi, ticker, series) for lo, hi in chunks.windows(start, end)]
     if len(quotes) == 1:
         return quotes[0]
     merged = dict(quotes[0])
@@ -178,7 +180,7 @@ def cmd_catalog(args: argparse.Namespace, io: Io, client: Client) -> int:
 
 
 def cmd_estimate(args: argparse.Namespace, io: Io, client: Client) -> int:
-    quote = estimate_range(client, args.dataset, args.start, args.end, args.ticker)
+    quote = estimate_range(client, args.dataset, args.start, args.end, args.ticker, args.series)
     if args.json:
         io.say(json.dumps(quote, indent=2, sort_keys=True))
     else:
@@ -218,7 +220,7 @@ class Run:
     def load(self, bounds: List[Tuple[str, str]]) -> List[Job]:
         jobs = []
         for start, end in bounds:
-            job = Job(self.args.out, self.args.dataset, start, end, self.args.ticker).load()
+            job = Job(self.args.out, self.args.dataset, start, end, self.args.ticker, self.args.series).load()
             parts = job.state.get("parts")
             if job.status == "split" and parts:
                 jobs.extend(self.load([(str(p[0]), str(p[1])) for p in parts]))
@@ -228,7 +230,7 @@ class Run:
 
     def piece_bounds(self) -> List[Tuple[str, str]]:
         # A slice is one server-side cut per request: never split by day, only at the 31-day limit.
-        if self.args.ticker:
+        if self.args.ticker or self.args.series:
             return chunks.windows(self.args.start, self.args.end)
         return chunks.days(self.args.start, self.args.end)
 
@@ -255,7 +257,7 @@ class Run:
         while True:
             job.mark("requesting", requested={"from": start, "to": end})  # a crash from here on is an unknown outcome
             try:
-                reply = self.client.manifest(self.args.dataset, start, end, self.args.ticker)  # type: ignore[union-attr]
+                reply = self.client.manifest(self.args.dataset, start, end, self.args.ticker, self.args.series)  # type: ignore[union-attr]
             except UnknownOutcome as error:
                 job.mark("unknown")
                 self.io.warn(f"{label(job)}: no readable answer to the manifest request ({error}). It may have been charged. "
@@ -385,7 +387,7 @@ class Run:
         done: Dict[str, Tuple[FileResult, int, Optional[str]]] = {}
         while True:
             try:
-                entries = plan(job.state["manifest"], self.args.dataset, self.args.ticker)
+                entries = plan(job.state["manifest"], self.args.dataset, self.args.ticker, self.args.series)
             except LayoutError as error:
                 self.io.warn(f"{label(job)}: {error}")
                 return self.finish(job, [], extra_code=EXIT_UNKNOWN)
@@ -445,9 +447,9 @@ class Run:
             if job.id in self.refreshed:
                 self.stop(EXIT_FAIL)  # links outlived twice in this run: buying more now would likely outlive them again
             return False
-        narrowed = None if self.args.ticker else chunks.narrowed([e["key"] for e in todo])
+        narrowed = None if (self.args.ticker or self.args.series) else chunks.narrowed([e["key"] for e in todo])
         start, end = narrowed or (job.start, job.end)
-        quote = estimate_range(self.client, self.args.dataset, start, end, self.args.ticker)  # type: ignore[arg-type]
+        quote = estimate_range(self.client, self.args.dataset, start, end, self.args.ticker, self.args.series)  # type: ignore[arg-type]
         show_estimate(self.io, quote)
         if quote.get("bytes") is None and self.args.yes:
             self.io.warn("The estimate states no size, so --yes does not approve it. Rerun at a terminal to decide.")
@@ -505,11 +507,11 @@ class Run:
                              "It is skipped; check your usage in the Console, then rerun with --rebuy-unknown to request it again.")
         need = [j for j in self.jobs if self.needs_purchase(j)]
         if need:
-            quote = estimate_range(self.client, self.args.dataset, need[0].start, need[-1].end, self.args.ticker)  # type: ignore[arg-type]
+            quote = estimate_range(self.client, self.args.dataset, need[0].start, need[-1].end, self.args.ticker, self.args.series)  # type: ignore[arg-type]
             show_estimate(self.io, quote)
             if len(need) > 1:
                 self.io.say(f"Requested as {len(need)} manifests, in order"
-                            + (", one per 31 days" if self.args.ticker else ", one per UTC day")
+                            + (", one per 31 days" if (self.args.ticker or self.args.series) else ", one per UTC day")
                             + f". Each is billed in whole GB (10^9 bytes), rounded up, so the total can be up to {len(need)} GB above this estimate.")
             if quote.get("bytes") is None and self.args.yes:
                 self.io.warn("The estimate states no size, so --yes does not approve it. Rerun at a terminal to decide, or narrow the range.")
@@ -543,7 +545,7 @@ class Run:
                     self.record(job, "not_downloaded", EXIT_FAIL, "no manifest held for this piece; run download")
                 continue
             results = []
-            for entry in plan(job.state["manifest"], self.args.dataset, self.args.ticker):
+            for entry in plan(job.state["manifest"], self.args.dataset, self.args.ticker, self.args.series):
                 path = os.path.join(self.args.out, entry["rel"])
                 if entry["error"]:
                     status, detail = "unplaceable", entry["error"]
@@ -566,7 +568,7 @@ class Run:
         for r in self.results:
             counts[r.status] = counts.get(r.status, 0) + 1
         report = {
-            "request": {"dataset": args.dataset, "from": args.start, "to": args.end, "ticker": args.ticker},
+            "request": {"dataset": args.dataset, "from": args.start, "to": args.end, "ticker": args.ticker, **({"series": args.series} if args.series else {})},
             "pieces": self.pieces,
             "manifests_requested": sum(int(j.state.get("charged_requests", 0)) for j in self.jobs),
             "charges": [c for j in self.jobs for c in j.state.get("charges", [])],
@@ -575,7 +577,7 @@ class Run:
         }
         base = os.path.join(args.out, args.dataset)
         os.makedirs(base, exist_ok=True)
-        report_name = f"_report-{job_id(args.dataset, args.start, args.end, args.ticker)}.json"
+        report_name = f"_report-{job_id(args.dataset, args.start, args.end, args.ticker, args.series)}.json"
         with open(os.path.join(base, report_name), "w", encoding="utf-8") as handle:
             json.dump(report, handle, indent=2, sort_keys=True)
         fetched = sum(r.bytes_fetched for r in self.results)
@@ -609,11 +611,11 @@ def merge(old: dict, fresh: dict, narrowed: Optional[Tuple[str, str]], done_rels
     and checksum; one the fresh manifest no longer lists is marked withdrawn (unless it is already
     here); objects outside those hours keep theirs.
     """
-    if args.ticker or not narrowed:
+    if args.ticker or args.series or not narrowed:
         return fresh
     lo, hi = chunks.parse(narrowed[0], False), chunks.parse(narrowed[1], True)
     by_key = {str(o.get("key")): o for o in fresh.get("objects") or [] if isinstance(o, dict)}
-    done_keys = {e["key"] for e in plan(old, args.dataset, args.ticker) if e["rel"] in done_rels}
+    done_keys = {e["key"] for e in plan(old, args.dataset, args.ticker, args.series) if e["rel"] in done_rels}
     objects = []
     for obj in old.get("objects") or []:
         key = str(obj.get("key"))
@@ -666,6 +668,12 @@ def _ticker(value: str) -> str:
     return value
 
 
+def _series(value: str) -> str:
+    if not SERIES.fullmatch(value):
+        raise argparse.ArgumentTypeError("not a series ticker (A-Z and 0-9 only, at most 32 characters, e.g. KXETH15M)")
+    return value
+
+
 def _dataset(value: str) -> str:
     if not DATASET.fullmatch(value):
         raise argparse.ArgumentTypeError("not a dataset name; see bravado-data catalog")
@@ -693,7 +701,11 @@ def parser() -> argparse.ArgumentParser:
         p.add_argument("dataset", type=_dataset)
         p.add_argument("--from", dest="start", required=True, type=_bound, help="first UTC day or hour, inclusive")
         p.add_argument("--to", dest="end", required=True, type=_bound, help="last UTC day or hour, inclusive")
-        p.add_argument("--ticker", type=_ticker, default=None, help="one market: a per-market slice")
+        # One market or one series, never both: argparse refuses the pair before anything is sent.
+        subject = p.add_mutually_exclusive_group()
+        subject.add_argument("--ticker", type=_ticker, default=None, help="one market: a per-market slice")
+        subject.add_argument("--series", type=_series, default=None,
+                             help="one series (e.g. KXETH15M): a slice of every market whose ticker starts with it")
 
     est = sub.add_parser("estimate", help="the size and cost of a request")
     window(est)

@@ -26,6 +26,7 @@ from urllib.parse import parse_qsl, quote, unquote, urlsplit
 
 EMPTY_SHA = hashlib.sha256(b"").hexdigest()
 TICKER = re.compile(r"^[A-Z0-9](?:[A-Z0-9-]|\.(?=[A-Z0-9])){0,63}$")
+SERIES = re.compile(r"[A-Z0-9]{1,32}\Z")
 BOUND = re.compile(r"^\d{4}-\d{2}-\d{2}(T([01]\d|2[0-3]))?$")
 
 
@@ -171,6 +172,10 @@ class FakeBravado:
             return h._json(401, {"code": "INVALID_SIGNATURE", "error": "signature mismatch"})
         if "ticker" in query and not TICKER.match(query["ticker"]):
             return h._json(400, {"code": "FST_ERR_VALIDATION", "error": "querystring/ticker must match pattern"})
+        if "series" in query and not SERIES.match(query["series"]):
+            return h._json(400, {"code": "FST_ERR_VALIDATION", "error": "querystring/series must match pattern"})
+        if "series" in query and ("ticker" in query or "tickers" in query):
+            return h._json(400, {"code": "TICKER_SHAPE_CONFLICT", "error": "send ticker or series, not both"})
         for bound in ("from", "to"):
             if bound in query and not BOUND.match(query[bound]):
                 return h._json(400, {"code": "FST_ERR_VALIDATION", "error": f"querystring/{bound} must match pattern"})
@@ -183,15 +188,17 @@ class FakeBravado:
                                    or (len(window[0]) == 1 and window[2] < window[1])):
             return h._json(400, {"code": "INVALID_RANGE", "error": f"at most {self.max_range_days} days, in order"})
         if path.endswith("/bulk/estimate"):
-            chosen = self.slice_objects if "ticker" in query else [o for o in self.objects if self.in_window(o.key, window)]
+            sliced = "ticker" in query or "series" in query
+            chosen = self.slice_objects if sliced else [o for o in self.objects if self.in_window(o.key, window)]
             total = sum(len(o.data) for o in chosen)
             return h._json(200, {
                 "venue": "kalshi", "dataset": query.get("dataset"), "from": query.get("from"), "to": query.get("to"),
                 "ticker": query.get("ticker"), "tickers": [query["ticker"]] if "ticker" in query else [],
+                **({"series": query["series"]} if "series" in query else {}),
                 "bytes": None if self.estimate_bytes_null else str(total), "credits": 1, "usd": 0.01,
                 "usd_at_overage_rate": 0.01, "usd_reason": "test plan",
-                "exact": "ticker" not in query, "missing_days": [], "declared_gaps": [], "days_measured": 1,
-                "basis": "whole_day_partitions_upper_bound" if "ticker" in query else "measured_partitions",
+                "exact": not sliced, "missing_days": [], "declared_gaps": [], "days_measured": 1,
+                "basis": "whole_day_partitions_upper_bound" if sliced else "measured_partitions",
                 "reason": None, "purchasable": True, "observed_days": [],
             })
         dataset = path.rsplit("/", 1)[-1]
@@ -206,13 +213,16 @@ class FakeBravado:
             h.wfile.write(body)
             return
         ticker = query.get("ticker")
-        if ticker and self.pending_polls > 0:
+        series = query.get("series")
+        subject = ticker or series  # what the slice is cut for: one market, or every market of a series
+        if subject and self.pending_polls > 0:
             with self.lock:
                 self.pending_polls -= 1
             return h._json(202, {"state": "RUNNING", "query_execution_id": "q-1", "retry_after_seconds": 0, "ticker": ticker,
+                                 **({"series": series} if series else {}),
                                  "message": "The slice is being cut. Repeat this exact request to poll."}, {"Retry-After": "0"})
-        objects = self.slice_objects if ticker else [o for o in self.objects if self.in_window(o.key, window)]
-        if not ticker and not objects:
+        objects = self.slice_objects if subject else [o for o in self.objects if self.in_window(o.key, window)]
+        if not subject and not objects:
             return h._json(409, {"code": "BULK_RANGE_UNAVAILABLE", "error": "nothing served in this range",
                                  "unavailable_days": window[0]})
         if self.max_objects is not None and len(objects) > self.max_objects:
@@ -237,8 +247,8 @@ class FakeBravado:
         listed = []
         for i, obj in enumerate(objects):
             url = f"{self.url}/objects/{gen}/{obj.name}?X-Amz-Expires={self.ttl_seconds}&X-Amz-Signature=f00d{gen:04d}"
-            if ticker:
-                name = f"{ticker}_{query['from']}_{query['to']}_{str(i + 1).zfill(len(str(count)))}.parquet"
+            if subject:
+                name = f"{subject}_{query['from']}_{query['to']}_{str(i + 1).zfill(len(str(count)))}.parquet"
                 url += "&response-content-disposition=" + quote(f'attachment; filename="{name}"', safe="")
             listed.append({
                 "key": obj.key, "size_bytes": str(len(obj.data)),
@@ -247,7 +257,8 @@ class FakeBravado:
             })
         expires = (datetime.now(timezone.utc) + timedelta(seconds=self.ttl_seconds)).isoformat().replace("+00:00", "Z")
         h._json(200, {
-            "dataset": dataset, "from": query["from"], "to": query["to"], "ticker": ticker, "format": "parquet",
+            "dataset": dataset, "from": query["from"], "to": query["to"], "ticker": ticker,
+            **({"series": series} if series else {}), "format": "parquet",
             "compression": "zstd", "granularity": "test", "object_count": count,
             "total_bytes": str(sum(len(o.data) for o in objects)), "content_sha256_encoding": "base64",
             "presign_expires_at": expires, "objects": listed, "credits": {"request": 1, "bytes": 1,
