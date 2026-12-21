@@ -84,7 +84,21 @@ bravado-data catalog --json   # full field schemas, coverage and limitations
 bravado-data download book_snapshots --from 2026-12-13 --to 2026-12-13 --ticker KXBTCD-26DEC13-T101999.99 --out ./data
 ```
 
-A single-market slice is cut on request, as one request for up to 31 days. The CLI waits for it (the api answers
+On `book_events`, `--ticker` also takes a series code: capital letters and digits with no `-`, the part of a market
+ticker before its first `-`. It downloads every market of that series:
+
+```bash
+bravado-data download book_events --from 2026-12-10 --to 2026-12-12 --ticker KXSOL15M --out ./data
+```
+
+The series is checked before anything is charged. An unknown series stops the run (`404 UNKNOWN_SERIES`). A series
+that cannot be checked yet is answered `429 SERIES_UNVERIFIABLE`, and the CLI waits and asks again. A series with many
+markets can be refused as too large for one request (`409 BULK_SLICE_TOO_LARGE`, before anything is cut or charged):
+the CLI then asks for that range in two halves, and halves again until each part fits, and the estimate is split the
+same way. A part still too large at a single hour is reported with the sizes the api gave, and never asked again.
+Series codes work on `book_events` only.
+
+A slice, for one market or a whole series, is cut on request, as one request for up to 31 days. The CLI waits for it (the api answers
 "still cutting" with a suggested wait, and the CLI asks again, which starts no second cut). Starting the cut costs one
 request credit, and the download is charged as usual when the files are ready. The checks in between are free, because
 the CLI repeats the same request with the same key. The files land in `data/book_snapshots/ticker=<TICKER>/<from>_<to>/`.
@@ -108,7 +122,8 @@ How each day's request can end:
 - **Delivered**: downloaded and verified.
 - **No data**: the api serves nothing for that day. It is listed in the summary, nothing is charged, and the run goes
   on to the next day.
-- **Too large for one request**: the day is requested again in smaller parts, by hours.
+- **Too large for one request**: the day is requested again in smaller parts, by hours. Each part is its own
+  request: it costs one request credit when the api accepts it, and its download is charged as usual.
 - **Daily allowance reached**: your plan's per-UTC-day download allowance is used up. The run stops with exit code
   `7` and prints when it resets; finished days are kept. Rerun the same command after that time.
 

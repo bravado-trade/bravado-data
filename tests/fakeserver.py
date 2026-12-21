@@ -65,6 +65,12 @@ class FakeBravado:
         self.withhold_manifests = 0  # charged 200s whose body the api withheld
         self.deny_names: set = set()  # objects the store refuses with a 403 that is not expiry
         self.estimate_bytes_null = False
+        # A slice's worst-case read is (hours in the window) x slice_bytes_per_hour. Above slice_max_bytes, the
+        # estimate and the manifest of a ticker request answer the api's 409 BULK_SLICE_TOO_LARGE, before any cut.
+        self.slice_bytes_per_hour = 1
+        self.slice_max_bytes: Optional[int] = None
+        self.slice_limit_on = {"estimate", "manifest"}  # which calls apply it (the api applies it to both)
+        self.estimate_override: Optional[tuple] = None  # (status, body dict) answered to every estimate
         self.events: List[tuple] = []  # ("manifest", from) and ("get", name), in the order they happened
         self.api_requests: List[dict] = []
         self.object_gets: List[dict] = []
@@ -100,6 +106,23 @@ class FakeBravado:
         first_hour = int(start[11:13]) if "T" in start else 0
         last_hour = int(end[11:13]) if "T" in end else 23
         return days, first_hour, last_hour, ("T" in start or "T" in end)
+
+    @staticmethod
+    def window_hours(window: tuple) -> int:
+        days, first_hour, last_hour, _ = window
+        if len(days) == 1:
+            return last_hour - first_hour + 1
+        return (24 - first_hour) + 24 * (len(days) - 2) + (last_hour + 1)
+
+    def slice_too_large(self, query: dict, window: tuple, where: str) -> Optional[dict]:
+        """The api's refusal of a slice over the read limit (bulk-export.routes.ts), or None."""
+        if "ticker" not in query or self.slice_max_bytes is None or where not in self.slice_limit_on:
+            return None
+        worst = self.window_hours(window) * self.slice_bytes_per_hour
+        if worst <= self.slice_max_bytes:
+            return None
+        return {"code": "BULK_SLICE_TOO_LARGE", "error": "This slice would read more data than one request may. "
+                "Split the range into shorter requests.", "worst_bytes": str(worst), "max_bytes": str(self.slice_max_bytes)}
 
     def in_window(self, key: str, window: tuple) -> bool:
         days, first_hour, last_hour, hourly = window
@@ -183,6 +206,11 @@ class FakeBravado:
                                    or (len(window[0]) == 1 and window[2] < window[1])):
             return h._json(400, {"code": "INVALID_RANGE", "error": f"at most {self.max_range_days} days, in order"})
         if path.endswith("/bulk/estimate"):
+            if self.estimate_override:
+                return h._json(*self.estimate_override)
+            refusal = self.slice_too_large(query, window, "estimate")
+            if refusal:
+                return h._json(409, refusal)
             chosen = self.slice_objects if "ticker" in query else [o for o in self.objects if self.in_window(o.key, window)]
             total = sum(len(o.data) for o in chosen)
             return h._json(200, {
@@ -206,6 +234,9 @@ class FakeBravado:
             h.wfile.write(body)
             return
         ticker = query.get("ticker")
+        refusal = self.slice_too_large(query, window, "manifest")
+        if refusal:  # refused before any cut: nothing charged
+            return h._json(409, refusal)
         if ticker and self.pending_polls > 0:
             with self.lock:
                 self.pending_polls -= 1
