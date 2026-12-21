@@ -122,7 +122,8 @@ How each day's request can end:
 - **Delivered**: downloaded and verified.
 - **No data**: the api serves nothing for that day. It is listed in the summary, nothing is charged, and the run goes
   on to the next day.
-- **Too large for one request**: the day is requested again in smaller parts, by hours.
+- **Too large for one request**: the day is requested again in smaller parts, by hours. Each part is its own
+  request: it costs one request credit when the api accepts it, and its download is charged as usual.
 - **Daily allowance reached**: your plan's per-UTC-day download allowance is used up. The run stops with exit code
   `7` and prints when it resets; finished days are kept. Rerun the same command after that time.
 
