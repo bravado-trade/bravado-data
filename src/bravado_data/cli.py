@@ -41,6 +41,9 @@ BOUND = re.compile(r"\d{4}-\d{2}-\d{2}(T([01]\d|2[0-3]))?")
 TICKER = re.compile(r"[A-Z0-9](?:[A-Z0-9-]|\.(?=[A-Z0-9])){0,63}")
 DATASET = re.compile(r"[a-z0-9][a-z0-9_]{0,63}")
 UPPER_BOUND = "whole_day_partitions_upper_bound"
+# A slice whose worst-case read is over the api's per-request limit. The api refuses it before any query, so
+# nothing is charged, and its body carries `worst_bytes` and `max_bytes`. It is split like a 413.
+SLICE_TOO_LARGE = "BULK_SLICE_TOO_LARGE"
 
 
 class Io:
@@ -114,11 +117,34 @@ def show_estimate(io: Io, quote: dict) -> None:
     io.say(line + f"  [basis: {quote.get('basis') or 'unknown'}]")
     if quote.get("windows"):
         io.say(f"  Summed over {quote['windows']} estimates of at most {chunks.MAX_RANGE_DAYS} days each.")
+    if quote.get("split_windows"):
+        io.say(f"  {quote['split_windows']} window(s) were too large for one request and were estimated in parts.")
     if quote.get("ticker"):
         io.say("  A per-market slice is priced at the whole-day ceiling; the slice delivered is smaller.")
     if quote.get("reason"):
         io.say(f"  {quote['reason']}")
     show_gaps(io, quote)
+
+
+def too_large_detail(body: dict) -> str:
+    """', worst_bytes W (h), max_bytes M (h)' from a too-large refusal, or '' when it carries neither."""
+    sizes = [(key, body.get(key)) for key in ("worst_bytes", "max_bytes") if body.get(key) is not None]
+    return "".join(f", {key} {value} ({human_bytes(value)})" for key, value in sizes)
+
+
+def _window_quotes(client: Client, dataset: str, start: str, end: str, ticker: Optional[str]) -> List[dict]:
+    """The quotes for one window. A window refused as too large is halved and each half quoted again, never
+    counted as 0. At a single hour (`halves` gives None) the refusal is raised, naming both sizes."""
+    try:
+        return [client.estimate(dataset, start, end, ticker)]
+    except ApiError as error:
+        if not (error.status == 409 and error.code == SLICE_TOO_LARGE):
+            raise
+        parts = chunks.halves(start, end)
+        if not parts:
+            message = f"{start}..{end} is still too large for one request at its smallest size{too_large_detail(error.body)}"
+            raise ApiError(error.status, error.code, dict(error.body, error=message), error.headers) from None
+        return [quote for lo, hi in parts for quote in _window_quotes(client, dataset, lo, hi, ticker)]
 
 
 def _sum(values: List[object], cast: Callable[[object], object]) -> object:
@@ -131,11 +157,18 @@ def _sum(values: List[object], cast: Callable[[object], object]) -> object:
 
 
 def estimate_range(client: Client, dataset: str, start: str, end: str, ticker: Optional[str]) -> dict:
-    """One estimate per window the api accepts (31 days), summed. Nothing here is charged for data."""
-    quotes = [client.estimate(dataset, lo, hi, ticker) for lo, hi in chunks.windows(start, end)]
+    """One estimate per window the api accepts (31 days), summed. Nothing here is charged for data. A window
+    refused as too large for one request is estimated in parts (`split_windows` counts those windows)."""
+    quotes, split = [], 0
+    for lo, hi in chunks.windows(start, end):
+        parts = _window_quotes(client, dataset, lo, hi, ticker)
+        split += len(parts) > 1
+        quotes.extend(parts)
     if len(quotes) == 1:
         return quotes[0]
     merged = dict(quotes[0])
+    if split:
+        merged["split_windows"] = split
     total = _sum([q.get("bytes") for q in quotes], lambda v: int(str(v)))
     usd = _sum([q.get("usd") for q in quotes], lambda v: float(str(v)))
     merged.update({
@@ -280,7 +313,7 @@ class Run:
                 kind = "refused"
                 if error.status == 409 and error.code in ("BULK_RANGE_UNAVAILABLE", "BULK_SLICE_RANGE_UNAVAILABLE"):
                     kind = "empty"
-                elif error.status == 413:
+                elif error.status == 413 or (error.status == 409 and error.code == SLICE_TOO_LARGE):
                     kind = "too_large"
                 elif error.status == 402:
                     kind = "cap" if error.code == "BULK_DAILY_CAP_REACHED" else "credit_limit"
@@ -354,6 +387,13 @@ class Run:
         elif answer.kind in ("unknown", "unusable"):
             self.record(job, answer.kind, EXIT_UNKNOWN)
             self.stop(EXIT_UNKNOWN)
+        elif too_big and code == SLICE_TOO_LARGE:
+            # halves() gave nothing (a single hour) and it is still too large: reported, never asked again with these bounds.
+            detail = too_large_detail(body)
+            self.io.warn(f"{label(job)}: still too large for one request at its smallest size ({code}{detail}). "
+                         "Nothing was charged for it.")
+            self.record(job, "refused", EXIT_FAIL, code + detail)
+            self.stop(EXIT_FAIL)
         else:
             self.io.warn(f"{label(job)}: refused, {error}. Nothing was charged for data.")
             show_gaps(self.io, body)
